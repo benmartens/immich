@@ -19,10 +19,12 @@ final timelineServiceProvider = Provider<TimelineService>(
     if (ref.watch(recentDevicePhotosEnabledProvider)) {
       final albumIds = ref.watch(appConfigProvider.select((config) => config.timeline.recentDeviceAlbumIds));
       final userId = ref.watch(currentUserProvider.select((user) => user?.id));
-      final cutoff = ref.watch(recentDeviceCutoffProvider);
+      final (cutoffIsUsable, cutoffSeconds) = ref.watch(
+        recentDeviceCutoffProvider.select((cutoff) => (cutoff.hasValue && !cutoff.hasError, cutoff.valueOrNull)),
+      );
       recentDevicePhotos = RecentDeviceTimeline(
-        albumIds: userId != null && cutoff.hasValue && !cutoff.hasError ? albumIds : const [],
-        cutoffSeconds: cutoff.valueOrNull,
+        albumIds: userId != null && cutoffIsUsable ? albumIds : const [],
+        cutoffSeconds: cutoffSeconds,
       );
     }
     final timelineService = ref

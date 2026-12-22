@@ -10,6 +10,7 @@ import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/domain/models/config/app_config.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
+import 'package:immich_mobile/presentation/widgets/images/thumbnail_tile.widget.dart';
 import 'package:immich_mobile/presentation/widgets/timeline/timeline.widget.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/timeline.provider.dart';
@@ -18,6 +19,104 @@ import 'package:immich_mobile/routing/app_navigation_observer.dart';
 import '../../../fixtures/asset.stub.dart';
 
 void main() {
+  for (final replaceService in [false, true]) {
+    testWidgets('keeps the visible row when newer photos ${replaceService ? 'reload' : 'update'} the timeline', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(400, 800);
+      addTearDown(tester.view.reset);
+
+      final updates = StreamController<List<Bucket>>.broadcast();
+      addTearDown(updates.close);
+      final recentDate = DateTime(2025, 6);
+      final oldDate = DateTime(2024, 12);
+      final old = List.generate(120, (i) => LocalAssetStub.image1.copyWith(id: 'old-$i', createdAt: oldDate));
+      List<BaseAsset> assets = [];
+      void showNewerPhotos(int count) {
+        final recent = List.generate(
+          count,
+          (i) => LocalAssetStub.image1.copyWith(id: 'recent-${count - i}', createdAt: recentDate),
+        );
+        assets = [...recent, ...old];
+        updates.add([
+          TimeBucket(date: recentDate, assetCount: recent.length),
+          TimeBucket(date: oldDate, assetCount: old.length),
+        ]);
+      }
+
+      final container = ProviderContainer(
+        overrides: [
+          timelineServiceProvider.overrideWith((ref) {
+            final service = TimelineService((
+              assetSource: (i, n) async => assets.skip(i).take(n).toList(),
+              bucketSource: () => updates.stream,
+              origin: TimelineOrigin.main,
+            ));
+            ref.onDispose(service.dispose);
+            return service;
+          }),
+          appConfigProvider.overrideWithValue(const AppConfig()),
+        ],
+      );
+      addTearDown(container.dispose);
+      final router = RootStackRouter.build(
+        routes: [
+          AutoRoute(
+            initial: true,
+            page: PageInfo(
+              'Timeline',
+              builder: (_) => const Timeline(
+                withScrubber: false,
+                readOnly: true,
+                appBar: SliverToBoxAdapter(child: SizedBox(height: 32)),
+                topSliverWidget: SliverToBoxAdapter(child: SizedBox(height: 80)),
+                scrollAnchorScope: 'main',
+              ),
+            ),
+          ),
+        ],
+      );
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp.router(routerConfig: router.config()),
+        ),
+      );
+      await tester.pump();
+      showNewerPhotos(20);
+      await tester.pumpAndSettle();
+
+      final scrollView = find.byType(CustomScrollView);
+      ScrollPosition position() =>
+          tester.state<ScrollableState>(find.descendant(of: scrollView, matching: find.byType(Scrollable))).position;
+      Finder photo(String id) => find.byWidgetPredicate((widget) => widget is ThumbnailTile && widget.asset?.id == id);
+
+      position().jumpTo(1100);
+      await tester.pumpAndSettle();
+      final oldPhoto = photo('old-24');
+      final originalY = tester.getTopLeft(oldPhoto).dy;
+      expect(originalY, inInclusiveRange(0.0, 800.0));
+
+      if (replaceService) {
+        container.invalidate(timelineServiceProvider);
+        await tester.pump();
+        await tester.pump();
+        expect(scrollView, findsNothing);
+      }
+      showNewerPhotos(36);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(oldPhoto).dy, closeTo(originalY, 0.1));
+
+      position().jumpTo(0);
+      await tester.pumpAndSettle();
+      showNewerPhotos(40);
+      await tester.pumpAndSettle();
+      expect(position().pixels, 0);
+      expect(tester.getTopLeft(photo('recent-40')).dy, inInclusiveRange(0.0, 800.0));
+    });
+  }
+
   testWidgets('status bar tap only scrolls the timeline when it is the visible page', (tester) async {
     tester.view.devicePixelRatio = 3.0;
     tester.view.physicalSize = const Size(1206, 2622);

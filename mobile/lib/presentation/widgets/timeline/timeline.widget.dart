@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:auto_route/auto_route.dart';
 import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/events.model.dart';
 import 'package:immich_mobile/domain/models/timeline.model.dart';
@@ -45,6 +48,7 @@ class Timeline extends ConsumerWidget {
     this.readOnly = false,
     this.persistentBottomBar = false,
     this.loadingWidget,
+    this.scrollAnchorScope,
   });
 
   final Widget? topSliverWidget;
@@ -60,6 +64,7 @@ class Timeline extends ConsumerWidget {
   final bool readOnly;
   final bool persistentBottomBar;
   final Widget? loadingWidget;
+  final Object? scrollAnchorScope;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -93,6 +98,9 @@ class Timeline extends ConsumerWidget {
             snapToMonth: snapToMonth,
             maxWidth: constraints.maxWidth,
             loadingWidget: loadingWidget,
+            scrollAnchorScope: scrollAnchorScope == null
+                ? null
+                : (scrollAnchorScope, constraints.maxWidth, columnCount, groupBy),
           ),
         );
       },
@@ -123,6 +131,7 @@ class _SliverTimeline extends ConsumerStatefulWidget {
     this.snapToMonth = true,
     this.maxWidth,
     this.loadingWidget,
+    this.scrollAnchorScope,
   });
 
   final Widget? topSliverWidget;
@@ -135,16 +144,22 @@ class _SliverTimeline extends ConsumerStatefulWidget {
   final bool snapToMonth;
   final double? maxWidth;
   final Widget? loadingWidget;
+  final Object? scrollAnchorScope;
 
   @override
   ConsumerState createState() => _SliverTimelineState();
 }
+
+typedef _TimelineScrollAnchor = ({DateTime date, int row, double offsetWithinRow});
 
 class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBindingObserver {
   late final ScrollController _scrollController;
   StreamSubscription? _eventSubscription;
 
   int? _restoreAssetIndex;
+  final _segmentListKey = GlobalKey();
+  ({List<Segment> segments, double origin})? _anchorLayout;
+  _TimelineScrollAnchor? _scrollAnchor;
 
   final Debouncer _fastScrollDebouncer = Debouncer(interval: const Duration(milliseconds: 100));
 
@@ -161,6 +176,12 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
   @override
   void didUpdateWidget(covariant _SliverTimeline oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.scrollAnchorScope != oldWidget.scrollAnchorScope) {
+      _anchorLayout = null;
+      _scrollAnchor = null;
+    } else if (widget.topSliverWidgetHeight != oldWidget.topSliverWidgetHeight) {
+      _scrollAnchor ??= _captureScrollAnchor();
+    }
     if (widget.maxWidth != oldWidget.maxWidth) {
       // The updated args already regenerate the segments, only remember the scroll position to restore it afterwards
       final segments = ref.read(timelineSegmentProvider).valueOrNull;
@@ -226,6 +247,100 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
     _restoreAssetIndex = null;
   }
 
+  _TimelineScrollAnchor? _captureScrollAnchor() {
+    final layout = _anchorLayout;
+    if (layout == null || !_scrollController.hasClients) {
+      return null;
+    }
+    final position = _scrollController.position;
+    final offset = position.pixels - layout.origin;
+    if (!position.hasContentDimensions ||
+        position.isScrollingNotifier.value ||
+        position.pixels <= position.minScrollExtent ||
+        offset < 0) {
+      return null;
+    }
+    final segment = layout.segments.findByOffset(offset);
+    final bucket = segment?.bucket;
+    if (segment == null || bucket is! TimeBucket) {
+      return null;
+    }
+    final row = math.min(segment.getMinChildIndexForScrollOffset(offset), segment.lastIndex);
+    return (
+      date: bucket.date,
+      row: row - segment.firstIndex,
+      offsetWithinRow: offset - segment.indexToLayoutOffset(row),
+    );
+  }
+
+  void _preserveScrollPosition(AsyncValue<List<Segment>> state) {
+    final scope = widget.scrollAnchorScope;
+    if (scope == null) {
+      return;
+    }
+    final segments = state.valueOrNull;
+    if (state.isLoading || !identical(segments, _anchorLayout?.segments)) {
+      _scrollAnchor ??= _captureScrollAnchor();
+    }
+    if (state.isLoading || state.hasError || segments == null) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || scope != widget.scrollAnchorScope || !_scrollController.hasClients) {
+        return;
+      }
+      final current = ref.read(timelineSegmentProvider);
+      final sliver = _segmentListKey.currentContext?.findRenderObject();
+      if (current.isLoading ||
+          !identical(current.valueOrNull, segments) ||
+          sliver is! RenderSliver ||
+          sliver.geometry == null) {
+        return;
+      }
+      final origin = sliver.constraints.precedingScrollExtent;
+      _anchorLayout = (segments: segments, origin: origin);
+      final anchor = _scrollAnchor;
+      _scrollAnchor = null;
+      if (anchor != null) {
+        _restoreScrollAnchor(anchor, segments, origin);
+      }
+    });
+  }
+
+  void _restoreScrollAnchor(_TimelineScrollAnchor anchor, List<Segment> segments, double origin) {
+    final position = _scrollController.position;
+    if (!position.hasContentDimensions || position.isScrollingNotifier.value) {
+      return;
+    }
+    Segment? target;
+    Duration? nearestDistance;
+    for (final segment in segments) {
+      final bucket = segment.bucket;
+      if (bucket is TimeBucket) {
+        final distance = bucket.date.difference(anchor.date).abs();
+        if (nearestDistance == null || distance < nearestDistance) {
+          target = segment;
+          nearestDistance = distance;
+        }
+        if (distance == Duration.zero) {
+          break;
+        }
+      }
+    }
+    if (target == null) {
+      return;
+    }
+    final row = math.min(target.firstIndex + anchor.row, target.lastIndex);
+    final offset = (target.indexToLayoutOffset(row) + anchor.offsetWithinRow).clamp(
+      target.startOffset,
+      target.endOffset,
+    );
+    final targetOffset = (origin + offset).clamp(position.minScrollExtent, position.maxScrollExtent);
+    if ((targetOffset - position.pixels).abs() > precisionErrorTolerance) {
+      position.jumpTo(targetOffset);
+    }
+  }
+
   void _onMultiSelectionToggled(_, bool isEnabled) {
     EventStream.shared.emit(MultiSelectToggleEvent(isEnabled));
   }
@@ -259,8 +374,13 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
 
   /// Track whether the timeline is moving fast enough to defer per-row asset loading
   bool _onScrollVelocityNotification(ScrollNotification notification) {
-    // Only consider the primary timeline ScrollView (no nested views) and update events
-    if (notification.depth != 0 || notification is! ScrollUpdateNotification) {
+    if (notification.depth != 0) {
+      return false;
+    }
+    if (notification is ScrollStartNotification) {
+      _scrollAnchor = null;
+    }
+    if (notification is! ScrollUpdateNotification) {
       return false;
     }
 
@@ -276,6 +396,7 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
   }
 
   void _scrollToTop() {
+    _scrollAnchor = null;
     if (!_scrollController.hasClients) {
       return;
     }
@@ -284,6 +405,10 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
   }
 
   void _scrollToDate(DateTime date) {
+    _scrollAnchor = null;
+    if (!_scrollController.hasClients) {
+      return;
+    }
     final asyncSegments = ref.read(timelineSegmentProvider);
     asyncSegments.whenData((segments) {
       // Find the segment that contains assets from the target date
@@ -321,7 +446,11 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
 
   @override
   Widget build(BuildContext _) {
+    if (widget.scrollAnchorScope != null) {
+      ref.watch(timelineServiceProvider);
+    }
     final asyncSegments = ref.watch(timelineSegmentProvider);
+    _preserveScrollPosition(asyncSegments);
     final maxHeight = ref.watch(timelineArgsProvider.select((args) => args.maxHeight));
     final isSelectionMode = ref.watch(multiSelectProvider.select((s) => s.forceEnable));
     final isMultiSelectEnabled = ref.watch(multiSelectProvider.select((s) => s.isEnabled));
@@ -355,6 +484,7 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
             resizeToAvoidBottomInset: false,
             floatingActionButton: const DownloadStatusFloatingButton(),
             body: asyncSegments.widgetWhen(
+              skipLoadingOnRefresh: widget.scrollAnchorScope == null,
               onLoading: widget.loadingWidget != null ? () => widget.loadingWidget! : null,
               onData: (segments) {
                 final childCount = (segments.lastOrNull?.lastIndex ?? -1) + 1;
@@ -388,6 +518,7 @@ class _SliverTimelineState extends ConsumerState<_SliverTimeline> with WidgetsBi
                             widget.appBar!,
                           if (widget.topSliverWidget != null) widget.topSliverWidget!,
                           SliverSegmentedList(
+                            key: widget.scrollAnchorScope == null ? null : _segmentListKey,
                             segments: segments,
                             delegate: SliverChildBuilderDelegate(
                               (ctx, index) {

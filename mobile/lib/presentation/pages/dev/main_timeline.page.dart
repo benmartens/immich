@@ -7,7 +7,9 @@ import 'package:immich_mobile/presentation/widgets/memory/memory_lane.widget.dar
 import 'package:immich_mobile/presentation/widgets/timeline/timeline.widget.dart';
 import 'package:immich_mobile/providers/feature_message.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/memory.provider.dart';
+import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/timeline.provider.dart';
+import 'package:immich_mobile/providers/user.provider.dart';
 
 @RoutePage()
 class MainTimelinePage extends ConsumerStatefulWidget {
@@ -41,7 +43,16 @@ class _MainTimelinePageState extends ConsumerState<MainTimelinePage> {
 
   @override
   Widget build(BuildContext context) {
+    Object? scrollAnchorScope;
     if (ref.watch(recentDevicePhotosEnabledProvider)) {
+      final userId = ref.watch(currentUserProvider.select((user) => user?.id));
+      final users = ref.watch(timelineUsersProvider.select((users) => users.valueOrNull));
+      final feed = ref.watch(
+        appConfigProvider.select((config) => (config.timeline.groupAssetsBy, config.timeline.recentDeviceAlbumIds)),
+      );
+      if (userId != null) {
+        scrollAnchorScope = (userId, users, feed);
+      }
       ref.listen(recentDeviceCutoffProvider, (previous, next) {
         if (next.hasError && previous?.error != next.error) {
           ScaffoldMessenger.of(
@@ -55,6 +66,7 @@ class _MainTimelinePageState extends ConsumerState<MainTimelinePage> {
       topSliverWidget: const SliverToBoxAdapter(child: MemoryLane()),
       topSliverWidgetHeight: hasMemories ? 200 : 0,
       showStorageIndicator: true,
+      scrollAnchorScope: scrollAnchorScope,
     );
   }
 }
